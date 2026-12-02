@@ -30,6 +30,18 @@ jobs:
       - name: Scarica le regioni da Geofabrik e tiene solo strade e sentieri
         run: |
           set -euo pipefail
+          # Geofabrik a volte rallenta o chiude la connessione a metà (curl: (18) end of response with … bytes missing):
+          # riprendo il download da dove si era fermato (-C -), fino a 8 volte; se resta fermo sotto i 20 kB/s per
+          # 2 minuti lo interrompo e riprendo.
+          scarica() {
+            local url=$1 out=$2
+            for i in 1 2 3 4 5 6 7 8; do
+              curl -fsSL --retry 5 --retry-delay 30 --speed-limit 20000 --speed-time 120 -C - -o "$out" "$url" && return 0
+              echo "Download di $(basename "$url") interrotto ($(du -h "$out" 2>/dev/null | cut -f1) scaricati): riprendo tra $((i * 30)) secondi (tentativo $i)."
+              sleep $((i * 30))
+            done
+            return 1
+          }
           mkdir -p dati
           nomi=()
           while read -r r nome <&3; do
@@ -37,9 +49,17 @@ jobs:
             case "$r" in \#*) continue;; esac
             f="dati/$(echo "$r" | tr '/' '_').osm.pbf"
             echo "::group::$r"
-            curl -fsSL --retry 5 --retry-delay 30 -o "$f" "https://download.geofabrik.de/$r-latest.osm.pbf"
-            curl -fsSL --retry 5 --retry-delay 30 -o "$f.md5" "https://download.geofabrik.de/$r-latest.osm.pbf.md5"
-            echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c -
+            url="https://download.geofabrik.de/$r-latest.osm.pbf"
+            # se il controllo md5 non torna (es. Geofabrik ha pubblicato un file nuovo mentre scaricavo) ricomincio da capo, una volta
+            for prova in 1 2; do
+              rm -f "$f.md5"
+              curl -fsSL --retry 5 --retry-delay 30 -o "$f.md5" "$url.md5"
+              scarica "$url" "$f"
+              echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c - && break
+              [ "$prova" = 2 ] && { echo "::error::$r: il file scaricato non corrisponde al controllo md5 di Geofabrik."; exit 1; }
+              echo "Controllo md5 non riuscito: scarico di nuovo $r da capo."
+              rm -f "$f"
+            done
             ls -la "$f"
             osmium tags-filter --overwrite -o "${f%.osm.pbf}.vie.osm.pbf" "$f" w/highway
             rm "$f"
