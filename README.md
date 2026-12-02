@@ -16,6 +16,8 @@ utenti: solo i dati pubblici di OpenStreetMap, ridotti a quello che serve al fon
   scarica le regioni, prepara i quadretti e li pubblica come **release** "latest". Restano le ultime 3 release.
   Se GitHub non risponde (errore 504) ogni passo della pubblicazione viene ritentato fino a 5 volte; se a non riuscire è
   solo la cancellazione delle release vecchie, l'azione finisce comunque bene e la pulizia si rifà al giro dopo.
+  Se Geofabrik chiude la connessione a metà o rallenta troppo, il download riprende da dove si era fermato (fino a
+  8 volte) e alla fine viene controllato con l'md5 di Geofabrik.
 
 UltraXDesk, quando calcoli il fondo di una gara, scarica da
 `https://github.com/davcol7/ultraxdesk-osm/releases/latest/download/` solo l'indice e i quadretti che la traccia
