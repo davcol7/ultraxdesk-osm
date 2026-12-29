@@ -33,13 +33,42 @@ jobs:
           # Geofabrik a volte rallenta o chiude la connessione a metà (curl: (18) end of response with … bytes missing):
           # riprendo il download da dove si era fermato (-C -), fino a 8 volte; se resta fermo sotto i 20 kB/s per
           # 2 minuti lo interrompo e riprendo.
+          # Ogni minuto una riga con quanto è stato scaricato e a che velocità, per vedere nel log se Geofabrik va lento.
+          avanzamento() {
+            local out=$1 nome=$2 tot=$3 prima ora attesa
+            prima=$(stat -c %s "$out" 2>/dev/null || echo 0)
+            # quando il download finisce mi fermano con kill: tolgo anche l'attesa in corso
+            trap 'kill "$attesa" 2>/dev/null; exit 0' TERM
+            while true; do
+              sleep 60 &
+              attesa=$!
+              wait "$attesa"
+              ora=$(stat -c %s "$out" 2>/dev/null || echo 0)
+              if [ "$tot" -gt 0 ]; then
+                echo "$nome: $((ora / 1000000)) MB di $((tot / 1000000)) MB ($((ora * 100 / tot))%), $(((ora - prima) / 60000)) kB/s"
+              else
+                echo "$nome: $((ora / 1000000)) MB, $(((ora - prima) / 60000)) kB/s"
+              fi
+              prima=$ora
+            done
+          }
           scarica() {
-            local url=$1 out=$2
+            local url=$1 out=$2 nome=$3 tot mon inizio=$SECONDS durata
+            tot=$(curl -fsSIL "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }') || tot=0
+            echo "$nome: $((tot / 1000000)) MB da scaricare."
+            avanzamento "$out" "$nome" "$tot" &
+            mon=$!
             for i in 1 2 3 4 5 6 7 8; do
-              curl -fsSL --retry 5 --retry-delay 30 --speed-limit 20000 --speed-time 120 -C - -o "$out" "$url" && return 0
-              echo "Download di $(basename "$url") interrotto ($(du -h "$out" 2>/dev/null | cut -f1) scaricati): riprendo tra $((i * 30)) secondi (tentativo $i)."
+              if curl -fsSL --retry 5 --retry-delay 30 --speed-limit 20000 --speed-time 120 -C - -o "$out" "$url"; then
+                kill "$mon" 2>/dev/null || true
+                durata=$((SECONDS - inizio))
+                echo "$nome: scaricato in $((durata / 60)) min $((durata % 60)) s ($(( $(stat -c %s "$out") / (durata > 0 ? durata : 1) / 1000 )) kB/s di media)."
+                return 0
+              fi
+              echo "Download di $nome interrotto ($(du -h "$out" 2>/dev/null | cut -f1) scaricati): riprendo tra $((i * 30)) secondi (tentativo $i)."
               sleep $((i * 30))
             done
+            kill "$mon" 2>/dev/null || true
             return 1
           }
           mkdir -p dati
@@ -54,7 +83,7 @@ jobs:
             for prova in 1 2; do
               rm -f "$f.md5"
               curl -fsSL --retry 5 --retry-delay 30 -o "$f.md5" "$url.md5"
-              scarica "$url" "$f"
+              scarica "$url" "$f" "${nome:-$r}"
               echo "$(cut -d' ' -f1 "$f.md5")  $f" | md5sum -c - && break
               [ "$prova" = 2 ] && { echo "::error::$r: il file scaricato non corrisponde al controllo md5 di Geofabrik."; exit 1; }
               echo "Controllo md5 non riuscito: scarico di nuovo $r da capo."
@@ -97,9 +126,42 @@ jobs:
             gh release create "$tag" --draft --title "Quadretti del $DATA" \
               --notes "Strade e sentieri di OpenStreetMap ($REGIONI), dati Geofabrik del $DATA. © OpenStreetMap contributors, licenza ODbL."
           }
+          # Cancellare in un colpo una release con centinaia di file va in timeout (502/504): tolgo prima i file uno
+          # alla volta, poi la release e il suo tag. Se mi fermo a metà, al giro dopo riprendo dai file rimasti.
+          cancella_api() {
+            local out
+            for i in 1 2 3; do
+              out=$(gh api -X DELETE "$1" 2>&1) && return 0
+              grep -q "HTTP 404" <<<"$out" && return 0
+              echo "  $out (tentativo $i)"
+              sleep 10
+            done
+            return 1
+          }
+          # ritorna 1 se GitHub non risponde, 2 se sto per finire le chiamate concesse in un'ora (circa 1000)
           elimina() {
-            gh release view "$1" >/dev/null 2>&1 || return 0
-            gh release delete "$1" --yes --cleanup-tag
+            local info id tot n=0 a rimaste
+            if ! info=$(gh release view "$1" --json databaseId,assets --jq '.databaseId, (.assets[] | .apiUrl)' 2>&1); then
+              grep -q "release not found" <<<"$info" && return 0
+              echo "  $info"
+              return 1
+            fi
+            id=$(head -n 1 <<<"$info")
+            tot=$(($(wc -l <<<"$info") - 1))
+            echo "Cancello la release $1 ($tot file)."
+            while read -r a; do
+              [ -n "$a" ] || continue
+              cancella_api "${a#https://api.github.com/}" || return 1
+              n=$((n + 1))
+              if ((n % 50 == 0)); then
+                rimaste=$(gh api rate_limit --jq .resources.core.remaining 2>/dev/null || echo 1000)
+                echo "  $n file su $tot tolti."
+                ((rimaste >= 100)) || return 2
+              fi
+            done < <(tail -n +2 <<<"$info")
+            cancella_api "repos/$GITHUB_REPOSITORY/releases/$id" || return 1
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$1" >/dev/null 2>&1 || true
+            echo "Release $1 cancellata."
           }
           tag="dati-$DATA-${GITHUB_RUN_NUMBER}"
           # prima in bozza: l'app vede la release solo quando ha tutti i file
@@ -123,6 +185,12 @@ jobs:
           } > vecchie.txt || echo "::warning::Elenco delle release non letto: la pulizia si rifà al prossimo giro."
           while read -r vecchia; do
             [ -n "$vecchia" ] || continue
-            riprova elimina "$vecchia" \
-              || echo "::warning::Release $vecchia non cancellata: ci riprovo al prossimo giro."
+            esito=0
+            elimina "$vecchia" || esito=$?
+            if [ "$esito" = 2 ]; then
+              echo "::warning::Ho quasi finito le chiamate a GitHub concesse in un'ora: il resto della pulizia lo faccio al prossimo giro."
+              break
+            elif [ "$esito" != 0 ]; then
+              echo "::warning::Release $vecchia non cancellata del tutto: ci riprovo al prossimo giro."
+            fi
           done < vecchie.txt
