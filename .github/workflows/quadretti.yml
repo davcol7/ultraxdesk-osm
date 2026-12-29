@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: '17 2 2 * *'
   workflow_dispatch:
+    inputs:
+      solo_pulizia:
+        description: "Solo pulizia: toglie le release vecchie senza rifare i quadretti"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,12 +27,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Strumenti (osmium)
+        if: ${{ !inputs.solo_pulizia }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q osmium-tool
           pip install --quiet osmium
 
       - name: Scarica le regioni da Geofabrik e tiene solo strade e sentieri
+        if: ${{ !inputs.solo_pulizia }}
         run: |
           set -euo pipefail
           # Geofabrik a volte rallenta o chiude la connessione a metà (curl: (18) end of response with … bytes missing):
@@ -100,6 +107,7 @@ jobs:
           echo "REGIONI=$(IFS=,; echo "${nomi[*]}" | sed 's/,/, /g')" >> "$GITHUB_ENV"
 
       - name: Prepara i quadretti
+        if: ${{ !inputs.solo_pulizia }}
         run: |
           echo "DATA=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
           python3 quadretti.py dati/vie.osm.pbf quadretti --data "$(date -u +%Y-%m-%d)" --regioni "$REGIONI"
@@ -107,6 +115,7 @@ jobs:
           ls quadretti | wc -l
 
       - name: Pubblica la release
+        if: ${{ !inputs.solo_pulizia }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -126,6 +135,27 @@ jobs:
             gh release create "$tag" --draft --title "Quadretti del $DATA" \
               --notes "Strade e sentieri di OpenStreetMap ($REGIONI), dati Geofabrik del $DATA. © OpenStreetMap contributors, licenza ODbL."
           }
+          tag="dati-$DATA-${GITHUB_RUN_NUMBER}"
+          # prima in bozza: l'app vede la release solo quando ha tutti i file
+          riprova crea
+          # a gruppi di 50 file; --clobber rende sicuro ricaricare un gruppo già caricato a metà
+          cd quadretti
+          ls > ../file.txt
+          split -l 50 ../file.txt ../gruppo-
+          for g in ../gruppo-*; do
+            riprova xargs -a "$g" gh release upload "$tag" --clobber
+          done
+          cd ..
+          riprova gh release edit "$tag" --draft=false --latest
+          echo "Release $tag pubblicata."
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      # Anche da sola: Run workflow con "Solo pulizia" toglie le release vecchie senza rifare i quadretti (pochi minuti).
+      - name: Toglie le release vecchie
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           # Cancellare in un colpo una release con centinaia di file va in timeout (502/504): tolgo prima i file uno
           # alla volta, poi la release e il suo tag. Se mi fermo a metà, al giro dopo riprendo dai file rimasti.
           cancella_api() {
@@ -163,24 +193,11 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$1" >/dev/null 2>&1 || true
             echo "Release $1 cancellata."
           }
-          tag="dati-$DATA-${GITHUB_RUN_NUMBER}"
-          # prima in bozza: l'app vede la release solo quando ha tutti i file
-          riprova crea
-          # a gruppi di 50 file; --clobber rende sicuro ricaricare un gruppo già caricato a metà
-          cd quadretti
-          ls > ../file.txt
-          split -l 50 ../file.txt ../gruppo-
-          for g in ../gruppo-*; do
-            riprova xargs -a "$g" gh release upload "$tag" --clobber
-          done
-          cd ..
-          riprova gh release edit "$tag" --draft=false --latest
-          echo "Release $tag pubblicata."
 
           # pulizia: le bozze rimaste da giri falliti e le release vecchie (tiene le ultime 3). Se GitHub non risponde
           # non è grave: i dati nuovi sono già pubblicati e la pulizia si rifà al prossimo giro.
           {
-            gh release list --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' | grep -vx "$tag" || true
+            gh release list --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' | grep -vx "${TAG:-}" || true
             gh release list --limit 100 --json tagName,isDraft,isLatest --jq '.[] | select((.isDraft or .isLatest) | not) | .tagName' | tail -n +3
           } > vecchie.txt || echo "::warning::Elenco delle release non letto: la pulizia si rifà al prossimo giro."
           while read -r vecchia; do
