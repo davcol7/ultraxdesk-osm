@@ -18,6 +18,8 @@ utenti: solo i dati pubblici di OpenStreetMap, ridotti a quello che serve al fon
   solo la cancellazione delle release vecchie, l'azione finisce comunque bene e la pulizia si rifà al giro dopo.
   Le release vecchie si cancellano un file alla volta (in un colpo solo GitHub va in timeout con centinaia di file);
   se finiscono le chiamate a GitHub concesse in un'ora (circa 1000), il resto lo toglie il giro dopo.
+  Per togliere solo le release vecchie, senza rifare i quadretti: *Actions* → *Prepara i quadretti* → *Run workflow*,
+  spunta **Solo pulizia** e premi *Run workflow* (pochi minuti). Non tocca mai la release "latest" né le due prima.
   Se Geofabrik chiude la connessione a metà o rallenta troppo, il download riprende da dove si era fermato (fino a
   8 volte) e alla fine viene controllato con l'md5 di Geofabrik. Durante il download il log mostra ogni minuto quanto
   è stato scaricato e a che velocità (es. `Italia: 850 MB di 1900 MB (44%), 950 kB/s`), poi il tempo totale.
